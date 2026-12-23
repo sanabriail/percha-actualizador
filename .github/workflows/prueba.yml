@@ -70,3 +70,81 @@ jobs:
           if(result.last!==feed.time||!changes.some(c=>feed.items.some(i=>i.id===c.id&&i.checked===result.last&&i.price===c.price)))throw Error('No se confirmó la actualización')
           console.log('Guardado verificado',new Date(feed.time).toISOString(),'Coincidencias',result.matched,'Total',feed.items.length)
           JS
+  fotos:
+    needs: actualizar
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Analizar y verificar portadas
+        run: |
+          curl -fsSL --retry 2 https://percha-seleccion.tiktak-4347.chatgpt.site/data -o feed.json
+          if node -e "process.exit(require('./feed.json').feed.items.every(i=>i.visual)?0:1)"; then echo 'Todas las fotos analizadas'; exit 0; fi
+          cat > deps.txt <<'END'
+          ai-edge-litert==2.5.0 --hash=sha256:6d3ece7af6b2bb80442740f0c7f65da4947501528ff34bce819abe1ac0f8300c
+          numpy==2.3.5 --hash=sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28
+          pillow==12.1.1 --hash=sha256:7aac39bcf8d4770d089588a2e1dd111cbaa42df5a94be3114222057d68336bd0 --hash=sha256:aee2810642b2898bb187ced9b349e95d2a7272930796e022efaf12e99dccd293
+          END
+          python3.12 -m pip install --target libs --no-deps --only-binary=:all: --require-hashes -r deps.txt
+          curl -fsSL --retry 2 https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite -o visual.tflite
+          python3.12 - <<'PY'
+          import sys,io,base64,json,re,hashlib,urllib.request,concurrent.futures
+          sys.path.insert(0,'libs')
+          import numpy as np
+          from PIL import Image,ImageOps
+          from ai_edge_litert.interpreter import Interpreter
+          Image.MAX_IMAGE_PIXELS=12000000
+          model=open('visual.tflite','rb').read()
+          assert hashlib.sha256(model).hexdigest()=='bbbb4c51a55a53905af1daec995ca1aae355046f8839bb8c9f5ce9271394bc40'
+          net=Interpreter(model_content=model,num_threads=2)
+          net.allocate_tensors()
+          inp=net.get_input_details()[0]['index']
+          out=net.get_output_details()[0]['index']
+          def picture(i):
+              try:
+                  src=i['img']
+                  if src.startswith('data:image/'): raw=base64.b64decode(src.split(',',1)[1])
+                  elif re.fullmatch(r'https://images\d*\.vinted\.net/[\w./?=&%-]+',src):
+                      with urllib.request.urlopen(src,timeout=8) as r: raw=r.read(5000000)
+                  else: return
+                  im=ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert('RGB')
+                  w,h=im.size
+                  return i['id'],np.asarray(im.crop((w*.1,h*.1,w*.9,h*.9)).resize((224,224),Image.Resampling.BILINEAR))
+              except Exception: return
+          def embed(a):
+              net.set_tensor(inp,((a.astype(np.float32)-127.5)/127.5)[None])
+              net.invoke()
+              v=net.get_tensor(out).flatten()
+              assert v.size==1024 and np.isfinite(v).all() and np.max(np.abs(v))>0
+              code=base64.b64encode(np.rint(v*127/np.max(np.abs(v))).astype('i1').tobytes()).decode()
+              rgb=np.median(a[56:168,56:168,:].reshape(-1,3),axis=0).astype(int).tolist()
+              return [code,rgb]
+          items=json.load(open('feed.json',encoding='utf8'))['feed']['items']
+          vectors={}
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              for pair in pool.map(picture,[i for i in items if not i.get('visual')][:180]):
+                  if pair: vectors[pair[0]]=embed(pair[1])
+          json.dump(vectors,open('vectors.json','w'))
+          print('Analizadas',len(vectors),'de',len(items))
+          PY
+          node --input-type=module <<'JS'
+          const base='https://percha-seleccion.tiktak-4347.chatgpt.site'
+          const env=process.env
+          async function send(data){
+            const url=new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL)
+            url.searchParams.set('audience','percha-catalog-1508643978')
+            const auth=await fetch(url,{headers:{Authorization:'Bearer '+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},redirect:'error'})
+            if(!auth.ok)throw Error('Identidad GitHub '+auth.status)
+            const {value}=await auth.json()
+            const r=await fetch(base+'/sync-catalog',{method:'POST',redirect:'error',headers:{'content-type':'application/json','x-percha':'1','x-github-oidc':value},body:JSON.stringify({...data,time:Date.now()})})
+            if(!r.ok)throw Error('Percha '+data.action+' HTTP '+r.status)
+            return r.json()
+          }
+          import fs from 'node:fs'
+          const vectors=JSON.parse(fs.readFileSync('vectors.json','utf8'))
+          if(!Object.keys(vectors).length){console.log('Sin fotos pendientes accesibles');process.exit(0)}
+          const result=await send({action:'photos',vectors})
+          const feed=(await(await fetch(base+'/data')).json()).feed
+          if(!feed.items.every(i=>!vectors[i.id]||i.visual?.[0]===vectors[i.id][0]))throw Error('No se confirmó el guardado')
+          console.log('Fotos verificadas',feed.items.filter(i=>i.visual).length,'de',feed.items.length,'Nuevas',result.added)
+          JS
