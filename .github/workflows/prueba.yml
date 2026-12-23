@@ -1,0 +1,24 @@
+name: Comprobar catálogo español
+on: [push, workflow_dispatch]
+permissions: {}
+jobs:
+  comprobar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Validar catálogo y ficha sin guardar datos
+        run: |
+          node --input-type=module <<'JS'
+          async function read(url, label) {
+            const r = await fetch(url, {signal: AbortSignal.timeout(20000)})
+            console.log(label, 'HTTP', r.status)
+            if (!r.ok) throw Error('Respuesta no disponible')
+            return r.text()
+          }
+          const html = await read('https://www.vinted.es/catalog?search_text=Jersey+GANT+hombre&order=newest_first', 'Catálogo')
+          const id = html.match(/href="\/items\/(\d+)/)?.[1]
+          if (!id || !html.includes('productItem')) throw Error('Sin catálogo compatible')
+          const item = await read('https://www.vinted.es/items/'+id, 'Ficha')
+          if (!/"priceCurrency":"EUR","price":[\d.]+,"availability":"[^"]+"/.test(item)) throw Error('Sin precio o disponibilidad')
+          console.log('Catálogo, precio y disponibilidad accesibles')
+          JS
