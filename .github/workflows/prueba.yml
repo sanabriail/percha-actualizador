@@ -59,10 +59,22 @@ jobs:
             try{
               const r=await fetch('https://www.vinted.es/items/'+id,{signal:AbortSignal.timeout(12000)})
               if(!r.ok||!r.url.includes('/items/'+id))continue
-              const m=(await r.text()).match(/"priceCurrency":"EUR","price":([\d.]+),"availability":"([^"]+)"/)
-              if(m&&+m[1]>0)changes.push({id,price:+m[1],status:({InStock:'disponible',SoldOut:'vendido',Reserved:'reservado'})[m[2].split('/').pop()]})
+              const html=await r.text()
+              const photos=[...new Set([...html.matchAll(/data-testid="item-photo-\d+"[^>]*>\s*<img[^>]*?src="(https:\/\/images\d*\.vinted\.net\/[^" ]+)"/g)].map(x=>x[1].replaceAll('&amp;','&')))]
+              let styleText=''
+              for(const block of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)){
+                try{
+                  const product=JSON.parse(block[1])
+                  if(product['@type']!=='Product')continue
+                  const words=String(product.description||'').toLowerCase().match(/\b(?:slim|regular|recto|straight|oversized?|skinny|ajustado|relaxed|fitted|lana|wool|laine|wolle|merino|lino|linen|leinen|algodón|cotton|coton|cotone|cachemira|cachemire|cashmere|seda|silk|soie|piel|leather|ante|poliéster|polyester|viscosa|viscose|denim|jeans)\b/g)||[]
+                  styleText=[...new Set(words)].join(' ')
+                }catch{}
+              }
+              const m=html.match(/"priceCurrency":"EUR","price":([\d.]+),"availability":"([^"]+)"/)
+              if(m&&+m[1]>0)changes.push({id,...(photos.length?{photos}:{}),styleText,price:+m[1],status:({InStock:'disponible',SoldOut:'vendido',Reserved:'reservado'})[m[2].split('/').pop()]})
             }catch{}
           }
+          console.log('Fotos en fichas',changes.reduce((n,x)=>n+(x.photos?.length||0),0),'Con materiales o corte',changes.filter(x=>x.styleText).length)
           console.log('Consultas válidas',batches.length,'de',queries.length,'Fichas válidas',changes.length,'de',check.length)
           if(!batches.length||!changes.length)throw Error('Revisión incompleta de Vinted')
           const result=await send({action:'write',batches,changes})
