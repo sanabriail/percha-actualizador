@@ -1,24 +1,72 @@
-name: Comprobar catálogo español
-on: [push, workflow_dispatch]
-permissions: {}
+name: Actualizar Percha
+on:
+  schedule:
+    - cron: '5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/prueba.yml']
+permissions:
+  id-token: write
+concurrency:
+  group: percha-catalogo
+  cancel-in-progress: false
 jobs:
-  comprobar:
+  actualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Validar catálogo y ficha sin guardar datos
+      - name: Revisar anuncios y verificar el catálogo publicado
         run: |
           node --input-type=module <<'JS'
-          async function read(url, label) {
-            const r = await fetch(url, {signal: AbortSignal.timeout(20000)})
-            console.log(label, 'HTTP', r.status)
-            if (!r.ok) throw Error('Respuesta no disponible')
-            return r.text()
+          const base='https://percha-seleccion.tiktak-4347.chatgpt.site'
+          const env=process.env
+          async function send(data){
+            const url=new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL)
+            url.searchParams.set('audience','percha-catalog-1508643978')
+            const auth=await fetch(url,{headers:{Authorization:'Bearer '+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},redirect:'error'})
+            if(!auth.ok)throw Error('Identidad GitHub '+auth.status)
+            const {value}=await auth.json()
+            const r=await fetch(base+'/sync-catalog',{method:'POST',redirect:'error',headers:{'content-type':'application/json','x-percha':'1','x-github-oidc':value},body:JSON.stringify({...data,time:Date.now()})})
+            if(!r.ok)throw Error('Percha '+data.action+' HTTP '+r.status)
+            return r.json()
           }
-          const html = await read('https://www.vinted.es/catalog?search_text=Jersey+GANT+hombre&order=newest_first', 'Catálogo')
-          const id = html.match(/href="\/items\/(\d+)/)?.[1]
-          if (!id || !html.includes('productItem')) throw Error('Sin catálogo compatible')
-          const item = await read('https://www.vinted.es/items/'+id, 'Ficha')
-          if (!/"priceCurrency":"EUR","price":[\d.]+,"availability":"[^"]+"/.test(item)) throw Error('Sin precio o disponibilidad')
-          console.log('Catálogo, precio y disponibilidad accesibles')
+          const {queries,check}=await send({action:'read'}),batches=[],changes=[]
+          for(const {q,id} of queries){
+            const u=new URL('https://www.vinted.es/catalog')
+            u.searchParams.set('search_text',[q.title,q.brand,q.color,'hombre'].filter(Boolean).join(' '))
+            u.searchParams.set('order','newest_first')
+            try{
+              const r=await fetch(u,{signal:AbortSignal.timeout(12000)})
+              if(!r.ok)continue
+              const html=await r.text(),products=[]
+              for(const m of html.matchAll(/self\.__next_f\.push\((\[1,".*?"\])\)/g)){
+                let text;try{text=JSON.parse(m[1])[1]}catch{continue}
+                for(const a of text.split('"productItem":').slice(1)){
+                  try{
+                    const x=JSON.parse(a.split(',"pricingDto":')[0])
+                    const {id,title,price,thumbnailUrl}=x
+                    const {firstLine,accessibilityLabel}=x.itemBox
+                    products.push({id,title,price,thumbnailUrl,itemBox:{firstLine,accessibilityLabel},photos:x.photos.slice(0,8).map(({url})=>({url}))})
+                  }catch{}
+                }
+              }
+              if(products.length)batches.push({q,id,products:products.slice(0,100)})
+            }catch{}
+          }
+          for(const id of check){
+            if(!/^\d+$/.test(id))continue
+            try{
+              const r=await fetch('https://www.vinted.es/items/'+id,{signal:AbortSignal.timeout(12000)})
+              if(!r.ok||!r.url.includes('/items/'+id))continue
+              const m=(await r.text()).match(/"priceCurrency":"EUR","price":([\d.]+),"availability":"([^"]+)"/)
+              if(m&&+m[1]>0)changes.push({id,price:+m[1],status:({InStock:'disponible',SoldOut:'vendido',Reserved:'reservado'})[m[2].split('/').pop()]})
+            }catch{}
+          }
+          console.log('Consultas válidas',batches.length,'de',queries.length,'Fichas válidas',changes.length,'de',check.length)
+          if(!batches.length||!changes.length)throw Error('Revisión incompleta de Vinted')
+          const result=await send({action:'write',batches,changes})
+          const feed=(await(await fetch(base+'/data',{cache:'no-store'})).json()).feed
+          if(result.last!==feed.time||!changes.some(c=>feed.items.some(i=>i.id===c.id&&i.checked===result.last&&i.price===c.price)))throw Error('No se confirmó la actualización')
+          console.log('Guardado verificado',new Date(feed.time).toISOString(),'Coincidencias',result.matched,'Total',feed.items.length)
           JS
