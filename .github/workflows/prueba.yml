@@ -54,12 +54,37 @@ jobs:
               if(products.length)batches.push({q,id,products:products.slice(0,100)})
             }catch{}
           }
+          // Only a definitive listing response counts. Do not retry denied or rate-limited requests.
+          const states={InStock:'disponible',SoldOut:'vendido',OutOfStock:'vendido',Reserved:'reservado',Discontinued:'retirado'}
+          function extractStatus(html){
+            for(const block of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)){
+              try{
+                const parsed=JSON.parse(block[1]),nodes=Array.isArray(parsed)?parsed:parsed['@graph']||[parsed]
+                for(const node of nodes){
+                  if(![node['@type']].flat().includes('Product'))continue
+                  const offers=Array.isArray(node.offers)?node.offers:[node.offers]
+                  for(const offer of offers){
+                    if(!offer)continue
+                    const status=states[String(offer.availability||'').split('/').pop()],price=Number(offer.price)
+                    if(status&&offer.priceCurrency==='EUR'&&price>0)return {status,price}
+                    if(status&&status!=='disponible')return {status}
+                  }
+                }
+              }catch{}
+            }
+            const m=html.match(/"priceCurrency":"EUR","price":([\d.]+),"availability":"([^"]+)"/)
+            const status=m&&states[m[2].split('/').pop()]
+            return status&&+m[1]>0?{status,price:+m[1]}:null
+          }
           for(const id of check){
             if(!/^\d+$/.test(id))continue
             try{
               const r=await fetch('https://www.vinted.es/items/'+id,{signal:AbortSignal.timeout(12000)})
-              if(!r.ok||!r.url.includes('/items/'+id))continue
-              const html=await r.text()
+              const final=new URL(r.url),matches=final.hostname==='www.vinted.es'&&new RegExp('^/items/'+id+'(?:[-/]|$)').test(final.pathname)
+              if(matches&&(r.status===404||r.status===410)){changes.push({id,status:'retirado'});continue}
+              if(!r.ok||!matches){changes.push({id,status:'sin_confirmar'});continue}
+              const html=await r.text(),detail=extractStatus(html)
+              if(!detail){changes.push({id,status:'sin_confirmar'});continue}
               const photos=[...new Set([...html.matchAll(/data-testid="item-photo-\d+"[^>]*>\s*<img[^>]*?src="(https:\/\/images\d*\.vinted\.net\/[^" ]+)"/g)].map(x=>x[1].replaceAll('&amp;','&')))]
               let styleText=''
               for(const block of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)){
@@ -70,17 +95,16 @@ jobs:
                   styleText=[...new Set(words)].join(' ')
                 }catch{}
               }
-              const m=html.match(/"priceCurrency":"EUR","price":([\d.]+),"availability":"([^"]+)"/)
-              if(m&&+m[1]>0)changes.push({id,...(photos.length?{photos}:{}),styleText,price:+m[1],status:({InStock:'disponible',SoldOut:'vendido',Reserved:'reservado'})[m[2].split('/').pop()]})
-            }catch{}
+              changes.push({id,...detail,...(photos.length?{photos}:{}),styleText})
+            }catch{changes.push({id,status:'sin_confirmar'})}
           }
-          console.log('Fotos en fichas',changes.reduce((n,x)=>n+(x.photos?.length||0),0),'Con materiales o corte',changes.filter(x=>x.styleText).length)
-          console.log('Consultas válidas',batches.length,'de',queries.length,'Fichas válidas',changes.length,'de',check.length)
-          if(!batches.length||!changes.length)throw Error('Revisión incompleta de Vinted')
+          console.log('Consultas válidas',batches.length,'de',queries.length,'Fichas comprobadas',changes.filter(x=>x.status!=='sin_confirmar').length,'de',check.length,'Sin confirmar',changes.filter(x=>x.status==='sin_confirmar').length)
+          // Save status-only observations even if search returned no valid listings (and vice versa).
+          if(!batches.length&&!changes.length)throw Error('Revisión sin resultados de Vinted')
           const result=await send({action:'write',batches,changes})
           const feed=(await(await fetch(base+'/data',{cache:'no-store'})).json()).feed
-          if(result.last!==feed.time||!changes.some(c=>feed.items.some(i=>i.id===c.id&&i.checked===result.last&&i.price===c.price)))throw Error('No se confirmó la actualización')
-          console.log('Guardado verificado',new Date(feed.time).toISOString(),'Coincidencias',result.matched,'Total',feed.items.length)
+          if(result.last!==feed.time||result.availabilityTime!==(feed.availabilityTime||0)||result.availabilityChecked!==changes.length)throw Error('No se confirmó la actualización')
+          console.log('Guardado verificado',new Date(feed.time).toISOString(),'Coincidencias',result.matched,'Comprobaciones',result.availabilityChecked,'Total',feed.items.length)
           JS
   fotos:
     needs: actualizar
