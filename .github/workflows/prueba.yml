@@ -1,7 +1,7 @@
 name: Actualizar Percha
 on:
   schedule:
-    - cron: '5 * * * *'
+    - cron: '23 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
