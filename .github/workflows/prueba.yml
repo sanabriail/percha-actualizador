@@ -115,7 +115,7 @@ jobs:
       - name: Analizar y verificar galerías
         run: |
           curl -fsSL --retry 2 https://percha-seleccion.tiktak-4347.chatgpt.site/data -o feed.json
-          if node -e "process.exit(require('./feed.json').feed.items.every(i=>i.visual?.[2]?.n===Math.max(1,i.photos?.length||0))?0:1)"; then echo 'Todas las fotos analizadas'; exit 0; fi
+          if node -e "process.exit(require('./feed.json').feed.items.every(i=>i.visual?.[2]?.n===Math.max(1,i.photos?.length||0)&&typeof i.fashion==='string'&&i.fashion.length===1024)?0:1)"; then echo 'Todas las fotos analizadas'; exit 0; fi
           cat > deps.txt <<'END'
           ai-edge-litert==2.5.0 --hash=sha256:6d3ece7af6b2bb80442740f0c7f65da4947501528ff34bce819abe1ac0f8300c
           numpy==2.3.5 --hash=sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28
@@ -123,8 +123,20 @@ jobs:
           END
           python3.12 -m pip install --target libs --no-deps --only-binary=:all: --require-hashes -r deps.txt
           curl -fsSL --retry 2 https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite -o visual.tflite
+          # Optional, pinned specialized model. The original gallery flow continues on any optional setup failure.
+          cat > fashion-deps.txt <<'END'
+          onnxruntime==1.23.2 --hash=sha256:0f9b4ae77f8e3c9bee50c27bc1beede83f786fe1d52e99ac85aa8d65a01e9b77
+          END
+          export FASHION_READY=0
+          if python3.12 -m pip install --target fashion-libs --no-deps --only-binary=:all: --require-hashes -r fashion-deps.txt &&
+             curl -fsSL --max-time 120 'https://huggingface.co/Marqo/marqo-fashionSigLIP/resolve/c56244cc94f92419e8369fa71efdaf403b124ce8/onnx/vision_model_quantized.onnx' -o fashion.onnx &&
+             echo 'f1009cfce0eedd409f601e8351eedab72e8529641105eee6517821a9a634a2f4  fashion.onnx' | sha256sum --check --status; then
+            export FASHION_READY=1
+          else
+            echo 'FashionSigLIP no disponible; se conserva MobileNet'
+          fi
           python3.12 - <<'PY'
-          import sys,io,base64,json,re,hashlib,urllib.request,concurrent.futures
+          import sys,io,base64,json,re,hashlib,urllib.request,concurrent.futures,os
           sys.path.insert(0,'libs')
           import numpy as np
           from PIL import Image,ImageOps
@@ -136,6 +148,29 @@ jobs:
           net.allocate_tensors()
           inp=net.get_input_details()[0]['index']
           out=net.get_output_details()[0]['index']
+          model_id='marqo-fashionsiglip-int8-c56244c'
+          fashion_net=None
+          if os.environ.get('FASHION_READY')=='1':
+              try:
+                  sys.path.insert(0,'fashion-libs')
+                  import onnxruntime as ort
+                  opt=ort.SessionOptions()
+                  opt.intra_op_num_threads=1
+                  opt.inter_op_num_threads=1
+                  opt.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                  fashion_net=ort.InferenceSession('fashion.onnx',sess_options=opt,providers=['CPUExecutionProvider'])
+                  assert fashion_net.get_inputs()[0].name=='pixel_values'
+                  assert fashion_net.get_outputs()[0].name=='image_embeds'
+              except Exception:
+                  fashion_net=None
+                  print('FashionSigLIP no se pudo iniciar; se conserva MobileNet')
+          def embed_fashion(a):
+              # Official pinned preprocessor: full RGB cover, bicubic 224x224, rescale 1/255, mean/std .5.
+              x=((a.astype(np.float32)/255-.5)/.5).transpose(2,0,1)[None]
+              v=np.asarray(fashion_net.run(['image_embeds'],{'pixel_values':x})[0],dtype=np.float32).reshape(-1)
+              assert v.size==768 and np.isfinite(v).all() and np.linalg.norm(v)>0
+              v/=np.linalg.norm(v)
+              return base64.b64encode(np.rint(v*127/np.max(np.abs(v))).astype('i1').tobytes()).decode()
           def picture(i):
               try:
                   src=i['img']
@@ -145,7 +180,9 @@ jobs:
                   else: return
                   im=ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert('RGB')
                   w,h=im.size
-                  return i['id'],np.asarray(im.crop((w*.1,h*.1,w*.9,h*.9)).resize((224,224),Image.Resampling.BILINEAR))
+                  mobile=np.asarray(im.crop((w*.1,h*.1,w*.9,h*.9)).resize((224,224),Image.Resampling.BILINEAR)) if i['mobile'] else None
+                  fashion=np.asarray(im.resize((224,224),Image.Resampling.BICUBIC)) if i['fashion'] else None
+                  return i['id'],mobile,fashion
               except Exception: return
           def embed(a):
               net.set_tensor(inp,((a.astype(np.float32)-127.5)/127.5)[None])
@@ -168,16 +205,35 @@ jobs:
               outlier=dist>64
               return np.percentile(dist,80)<23 and 2<=outlier.sum()<=12 and (outlier[1:,1:] & (outlier[:-1,1:]|outlier[1:,:-1])).any()
           vectors={}
-          todo=sorted([i for i in items if needs(i)],key=lambda i:bool(i.get('visual')))[:180]
+          fashion_vectors={}
+          def fashion_missing(i):
+              return not isinstance(i.get('fashion'),str) or len(i['fashion'])!=1024
+          # Original high-priority gallery queue, then unused positions for fashion covers.
+          # At most 180 different items (same original limit); no more requests for those already in the gallery queue.
+          mobile_todo=sorted([i for i in items if needs(i)],key=lambda i:bool(i.get('visual')))[:180]
+          mobile_ids={i['id'] for i in mobile_todo}
+          fashion_only=[i for i in items if i['id'] not in mobile_ids and fashion_missing(i)][:180-len(mobile_todo)] if fashion_net is not None else []
+          todo=mobile_todo+fashion_only
           jobs=[]
           for i in todo:
-              urls=[i['img']]+(i.get('photos') or [])[1:]
-              for j,url in enumerate(urls): jobs.append({'id':(i['id'],j+1,len(urls)),'img':url})
+              mobile=i['id'] in mobile_ids
+              urls=[i['img']]+((i.get('photos') or [])[1:] if mobile else [])
+              for j,url in enumerate(urls):
+                  jobs.append({'id':(i['id'],j+1,len(urls)),'img':url,'mobile':mobile,'fashion':j==0 and fashion_net is not None})
           groups={}
           with concurrent.futures.ThreadPoolExecutor(5) as pool:
               for pair in pool.map(picture,jobs):
                   if not pair:continue
-                  (key,num,total),a=pair
+                  (key,num,total),a,crop=pair
+                  if crop is not None and fashion_net is not None:
+                      try:
+                          fashion_vectors[key]=embed_fashion(crop)
+                      except Exception:
+                          # Avoid repeating inference failures; continue gallery indexing.
+                          fashion_net=None
+                          print('FashionSigLIP falló durante la inferencia; se conserva MobileNet')
+                  if a is None:
+                      continue
                   code,rgb=embed(a)
                   v=np.frombuffer(base64.b64decode(code),dtype='i1').astype(float)
                   v/=np.linalg.norm(v)
@@ -194,7 +250,8 @@ jobs:
               vectors[key]=[code,rgb,m]
           print('Imágenes analizadas',sum(x[2]['n'] for x in vectors.values()),'de',len(jobs))
           json.dump(vectors,open('vectors.json','w'))
-          print('Analizadas',len(vectors),'de',len(items))
+          json.dump(fashion_vectors,open('fashion-vectors.json','w'))
+          print('Analizadas',len(vectors),'de',len(items),'FashionSigLIP',len(fashion_vectors))
           PY
           node --input-type=module <<'JS'
           const base='https://percha-seleccion.tiktak-4347.chatgpt.site'
@@ -211,9 +268,11 @@ jobs:
           }
           import fs from 'node:fs'
           const vectors=JSON.parse(fs.readFileSync('vectors.json','utf8'))
-          if(!Object.keys(vectors).length){console.log('Sin fotos pendientes accesibles');process.exit(0)}
-          const result=await send({action:'photos',vectors})
+          const fashionVectors=JSON.parse(fs.readFileSync('fashion-vectors.json','utf8'))
+          if(!Object.keys(vectors).length&&!Object.keys(fashionVectors).length){console.log('Sin fotos pendientes accesibles');process.exit(0)}
+          const result=await send({action:'photos',vectors,...(Object.keys(fashionVectors).length?{fashionModel:'marqo-fashionsiglip-int8-c56244c',fashionVectors}:{})})
           const feed=(await(await fetch(base+'/data')).json()).feed
           if(!feed.items.every(i=>!vectors[i.id]||(i.visual?.[0]===vectors[i.id][0]&&i.visual?.[2]?.n===vectors[i.id][2].n)))throw Error('No se confirmó el guardado')
-          console.log('Fotos verificadas',feed.items.filter(i=>i.visual).length,'de',feed.items.length,'Nuevas',result.added)
+          if(!feed.items.every(i=>!fashionVectors[i.id]||i.fashion===fashionVectors[i.id]))throw Error('No se confirmó FashionSigLIP')
+          console.log('Fotos verificadas',feed.items.filter(i=>i.visual).length,'de',feed.items.length,'Nuevas',result.added,'Marqo',feed.items.filter(i=>i.fashion).length,'Nuevas Marqo',result.fashionAdded||0)
           JS
